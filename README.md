@@ -90,6 +90,23 @@ harness recover
 harness doctor
 ```
 
+## Before You Launch: YOLO Is On by Default
+
+Read this before running `harness-codex` for the first time.
+
+- **Default (YOLO):** `harness-codex` adds `--dangerously-bypass-approvals-and-sandbox` to the `codex` command. Codex then runs without approval prompts and without its sandbox. It can run any command, edit any file, and use any network access or credentials your user account has (for example `git push`, cloud CLIs, or tokens in your environment). The HUD shows `YOLO`.
+- **`--no-yolo`:** removes only that one flag. Harness does not add `--sandbox`, `--ask-for-approval`, `--full-auto`, or any other policy flag. Codex falls back to its own defaults and your Codex config (for example `~/.codex/config.toml` or a profile). Everything else stays the same: git init, `AGENTS.md` creation, checkpoints, capture-on-exit, and tmux. The HUD shows `guarded`.
+- **Harness is not a sandbox and not a per-action approval tool.** It never blocks, filters, or asks you to confirm a Codex command. Checkpoints and replay are evidence recorded after the fact. Isolation and approvals come only from Codex's own policy, or from your environment (container, VM, separate OS user).
+
+Check the exact command before launching:
+
+```bash
+harness-codex --root my-coding-repo --dry-run            # shows the YOLO flag
+harness-codex --root my-coding-repo --no-yolo --dry-run  # same command without it
+```
+
+`--dry-run` prints the command and writes no session state.
+
 ## Quick Start
 
 Create or enter a coding repo, then start Harness:
@@ -109,7 +126,7 @@ Before Codex starts, Harness will:
 - write active session state under `.harness/state/`
 - record a `harness-codex-session-started` checkpoint
 
-Codex then runs with the target repo as its working directory.
+Codex then runs with the target repo as its working directory, in YOLO mode unless you passed `--no-yolo`.
 
 ## Recommended First Smoke Test
 
@@ -173,11 +190,29 @@ Memory layers:
 .harness/memory/archive.md  # cold historical memory
 ```
 
-Harness rejects unsupported categories and secret-like memory text. Do not store raw transcripts, long logs, API keys, tokens, `.env` contents, personal data, speculation, or unresolved discussion.
+Harness rejects memory entries that use an unsupported category or whose text, source, or reason matches a short list of secret-like patterns (for example `AKIA...`, `sk-...`, private-key headers, `token=` / `password=` / `api_key=`, `.env`). A matching entry is rejected, not redacted. This is a narrow pattern check, not a guarantee. Do not store raw transcripts, long logs, API keys, tokens, `.env` contents, personal data, speculation, or unresolved discussion.
+
+### Memory Filtering vs. Replay Retention
+
+The memory filter applies **only** to `.harness/memory/*.md`. Other records are kept as written, without filtering or redaction:
+
+| Record | Where | What is kept |
+| --- | --- | --- |
+| Checkpoint `--evidence` text | `checkpoints.jsonl` and `replay.jsonl` | Exactly what was passed |
+| Captured Codex session (on exit or `harness-capture-codex`) | `replay.jsonl` | Assistant messages, every tool call's **arguments** (including full shell commands), and every tool **output**, verbatim |
+
+If a command or its output printed a secret, that secret can be in `replay.jsonl`. Treat `.harness/` as sensitive. Recommendation: Harness does not create a `.gitignore`, so add `.harness/` to the target repo's `.gitignore` unless you want to commit it.
+
+`--no-capture-on-exit` only skips the automatic capture after Codex exits. It does **not**:
+
+- stop Codex from writing its own session logs (Harness reads them from `~/.codex/sessions` by default)
+- stop lifecycle checkpoints (they still record, with `capture_on_exit=disabled` in the evidence)
+- stop manual `harness-agent` checkpoints or `harness-capture-codex` runs from writing to replay
+- delete replay that was already recorded
 
 ## What Harness Writes
 
-Harness writes runtime state only inside the target repo:
+Harness's own project records go only into the target repo:
 
 ```text
 .harness/state/personal-harness-state.json
@@ -191,6 +226,8 @@ Harness writes runtime state only inside the target repo:
 
 The source repo is not required at runtime after installation. Installed CLI commands call package entrypoints, not local `scripts/...` paths.
 
+Outside `.harness/`, `harness-codex` also: creates the target directory, runs `git init -q`, and writes `AGENTS.md` when missing; reads Codex session logs under `~/.codex/sessions` (or `--capture-sessions-root`) for capture; and, inside tmux, changes the session's `mouse` / `status-left` options and opens a HUD pane, restoring the options when it exits. Codex itself is not limited to the repo. In YOLO mode it can write anywhere your user can (see [Before You Launch](#before-you-launch-yolo-is-on-by-default)).
+
 Global installation metadata is separate from every project:
 
 ```text
@@ -200,6 +237,32 @@ Global installation metadata is separate from every project:
 ~/.local/share/harness-codex/backups/
 ~/.local/share/harness-codex/logs/transactions.jsonl
 ```
+
+## Permissions and Approval
+
+"Current" columns describe what this checkout does. Recommendations are listed separately and are **not** enforced by the code or workflows.
+
+| Surface | Resources touched (current) | Minimum permission it needs (current) | Who approves (current) | Revoke / undo |
+| --- | --- | --- | --- | --- |
+| Runtime (`harness-codex`, `harness-agent`, `harness-status`, `harness-capture-codex`) | Target repo and its `.harness/`; read-only access to `~/.codex/sessions`; tmux options. Codex in YOLO mode: anything your user account can reach. | Read/write on the target repo; read on Codex session logs. Harness code does not read Codex or GitHub credentials. Codex's own login is managed by Codex. | You, once, when you choose YOLO or `--no-yolo`. In YOLO mode nothing approves each action. With `--no-yolo`, Codex's own approval policy decides. | Exit Codex. Revert repo changes with git. Delete `.harness/` to drop records. Revoke tokens at the provider (see below). |
+| Installer (`harness install` / `update` / `doctor` / `rollback` / `recover`) | `api.github.com` release metadata and assets (unauthenticated); `registry.npmjs.org` OMX tarball (sha512-pinned); `pip install --user` into base Python; npm global prefix (`oh-my-codex`, `omx`, two overlaid hook files); `~/.codex/{config.toml,hooks.json,AGENTS.md,prompts,skills,agents}` via `omx setup --scope user --force`; `~/.local/share/harness-codex` (releases, backups, manifest, transaction log); `.harness/state` of known project roots (schema migration). | Write access to user site-packages, the npm global prefix, `CODEX_HOME`, and `HARNESS_HOME`; outbound HTTPS to GitHub and npm. No GitHub token is sent. | The local user who runs the command. There is no interactive confirmation step; checksums on the release manifest, wheel, and OMX tarball are the only gate. | Automatic rollback on a failed install. Manual: `harness rollback [--backup-id ID]`, or `harness recover` after an interrupted transaction, then `harness doctor`. |
+| CI / release (`.github/workflows/ci.yml`, `release.yml`) | `ci.yml` (PRs, pushes to `main`): runs tests, builds a wheel and release candidate, uploads an artifact. `release.yml` (tags `v*`): `macos-release-smoke` job, then `release` job publishes assets with `gh release create`. | `ci.yml` declares no `permissions:`, so the repository's default `GITHUB_TOKEN` scope applies. `release.yml` sets `contents: write` at workflow level and `contents: read` for `macos-release-smoke`; the `release` job uses `GH_TOKEN: ${{ github.token }}`. | Anyone who can push a `v*` tag. The workflows define no `environment:`, so this repo configures no required-reviewer gate. Whether GitHub repository settings (rulesets, tag protection) add one cannot be determined from this checkout. | Delete the GitHub Release and the tag (`gh release delete vX.Y.Z`, `git push --delete origin vX.Y.Z`). The job token expires when the job ends. Machines that already installed the release must run `harness rollback` themselves. |
+
+Recommendations (not current behavior):
+
+- **Runtime:** for untrusted repos or prompts, use `--no-yolo` together with an explicit Codex sandbox/approval configuration, or run inside a container/VM. Keep long-lived tokens out of the shell environment of YOLO sessions. Gitignore `.harness/`.
+- **Installer:** run it only from the base Python you intend to keep. Run `harness doctor` afterwards and keep the `backup_id` from the install output. Review `~/.codex` changes if you keep other Codex hooks.
+- **CI / release:** add `permissions: contents: read` to `ci.yml`. Scope `contents: write` to the `release` job only. If you want human approval before publishing, add a GitHub `environment` with required reviewers and protect `v*` tags with a ruleset. None of this is configured in this repo today.
+
+### Local Rollback Does Not Undo Remote Effects
+
+`harness rollback` / `harness recover` only restore local files and the previously installed Harness package. Neither command, nor `git revert`, nor deleting `.harness/`, undoes anything that already left your machine:
+
+- API calls, `git push`es, deployments, or messages a Codex session made (especially in YOLO mode)
+- published GitHub Releases or tags
+- OpenAI/Codex, GitHub, cloud, or other tokens that were used or exposed, for example by appearing in command output that is now stored in `replay.jsonl` or in Codex session logs
+
+Revoke or rotate those tokens and delete the remote objects at the provider. Rollback also does not delete existing `.harness/` replay or memory.
 
 ## Command Reference
 
@@ -211,9 +274,10 @@ Global installation metadata is separate from every project:
 | `harness rollback` | Restore a previous transactional backup |
 | `harness recover` | Restore the backup named by an interrupted transaction journal |
 | `harness version` | Show package and committed installation versions |
-| `harness-codex --root .` | Launch Codex inside the Harness runtime |
-| `harness-codex --root . --dry-run` | Print the Codex launch command without running it |
-| `harness-codex --root . --no-capture-on-exit` | Disable final transcript capture |
+| `harness-codex --root .` | Launch Codex inside the Harness runtime (YOLO by default) |
+| `harness-codex --root . --no-yolo` | Launch without `--dangerously-bypass-approvals-and-sandbox`; Codex's own config decides sandbox/approvals |
+| `harness-codex --root . --dry-run` | Print the Codex launch command without running it or writing state |
+| `harness-codex --root . --no-capture-on-exit` | Skip only the automatic session capture after Codex exits |
 | `harness-codex --root . --no-auto-checkpoint` | Disable lifecycle checkpoints |
 | `harness-agent --flow-checkpoint ...` | Record a major workflow checkpoint |
 | `harness-agent --memory-sync ...` | Rotate/write selective memory without a checkpoint |
@@ -222,12 +286,12 @@ Global installation metadata is separate from every project:
 
 ## Safety Model
 
-Harness is designed to observe and record before it changes strategy:
+Harness records evidence. It does not enforce isolation. What it guarantees about its own behavior:
 
 - no destructive git commands in checkpoint recording
 - no overwrite of existing `AGENTS.md`
-- no `.omx/` product runtime ownership
-- no memory writes unless the entry passes category and sensitive-content checks
+- no `.omx/` project runtime ownership (the global installer does manage OMX; see [Permissions and Approval](#permissions-and-approval))
+- no memory writes unless the entry passes category and sensitive-pattern checks (replay and checkpoint evidence are not filtered)
 - no cross-repo session capture when `cwd` and launch time do not match
 - no update from a Git branch, draft release, prerelease, or checksum-mismatched artifact
 - automatic rollback when OMX setup, state migration, or any post-install smoke test fails
@@ -235,7 +299,7 @@ Harness is designed to observe and record before it changes strategy:
 
 Lifecycle checkpoints carry a unique session ID and persist detailed capture failures. They are compact JSONL evidence records, not prompt text that is automatically loaded into Codex context, so adding the session ID does not make sessions materially longer or consume tokens unless a workflow explicitly reads those files.
 
-`harness-codex` can launch Codex in YOLO mode because that is the intended coding-agent path here. Use it only in repositories and environments where that level of local authority is acceptable.
+`harness-codex` launches Codex in YOLO mode **by default**. Pass `--no-yolo` to hand sandbox and approval decisions back to Codex's own configuration. Only use the default in repositories and environments where giving Codex your full local authority is acceptable.
 
 ## Architecture
 
